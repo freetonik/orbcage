@@ -47,6 +47,10 @@ Host NAME
   UserKnownHostsFile ~/.orbstack/ssh/known_hosts
 ```
 
+## T3 code
+
+If you choose to install T3 code, the script will create a systemd user service, so the T3 instance will survive VM restarts.
+
 ## Shared folders
 
 A shared folder is convenient, but it is also the easiest way out of the VM:
