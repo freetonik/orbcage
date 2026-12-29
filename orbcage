@@ -1,0 +1,704 @@
+#!/bin/bash
+# Create and maintain an isolated OrbStack VM for coding agents.
+# Runs on macOS with the system Bash 3.2.
+# Commands and logins are called by a computed name.
+# shellcheck disable=SC2329
+set -euo pipefail
+
+NAME=""
+DEFAULT_NAME=orbcage
+ALL_TOOLS="claude codex agy pi t3 gh"
+
+usage() {
+  cat <<USAGE
+Usage: orbcage [-n NAME] COMMAND [OPTIONS]
+
+Commands:
+  up       Create the VM, or update the tools in it. Safe to run again.
+           Asks all questions first, then does the rest without stopping.
+  login    Sign in to GitHub and the installed agents where needed.
+  doctor   Check isolation, tools and logins.
+  teardown Delete the VM. Shows unpushed work and asks you to confirm.
+
+Options:
+  -n, --name NAME     VM name (default: $DEFAULT_NAME)
+  --tools LIST        Tools to install: all, none, or a list such as claude,t3
+                      Available: $ALL_TOOLS
+                      For an existing VM, this adds tools to it.
+  --git-config        Copy your git name, email and basic settings to the VM
+  --no-git-config     Do not copy them
+  --mount DIR[:PATH]  Share this Mac folder at PATH in the VM. Repeatable.
+                      Default PATH: the same path under the VM home folder.
+                      Only used when the VM is created.
+  --no-mount          Share no Mac folders. This is the safest option.
+  -h, --help          Show this help
+USAGE
+}
+
+say()  { printf '\n==> %s\n' "$*"; }
+ok()   { printf '  ok    %s\n' "$*"; }
+warn() { printf '  warn  %s\n' "$*"; }
+bad()  { printf '  FAIL  %s\n' "$*"; FAILED=1; }
+die()  { printf 'orbcage: %s\n' "$*" >&2; exit 1; }
+
+vm_exists() { orb info "$NAME" >/dev/null 2>&1; }
+vm_config() { orb config show | sed -n "s/^machine\.$NAME\.$1: *//p"; }
+# Run one shell command in the VM with the login PATH.
+vm() { orb -m "$NAME" bash -lc "$1"; }
+vm_quiet() { vm "$1" </dev/null >/dev/null 2>&1; }
+
+has_tool() { vm_quiet "command -v $1"; }
+
+check_name() {
+  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || { echo "invalid VM name: $1" >&2; return 1; }
+  case $1 in orb|docker|default) echo "'$1' is reserved by OrbStack" >&2; return 1 ;; esac
+}
+
+# --- up ----------------------------------------------------------------------
+
+# This part runs inside the VM. Its arguments are the tools to install.
+# It also updates each tool that is already installed.
+guest_setup() {
+  cat <<'GUEST'
+set -euo pipefail
+requested="$*"
+cd ~
+export DEBIAN_FRONTEND=noninteractive
+# Ubuntu can run apt by itself after boot. Wait for it.
+echo 'DPkg::Lock::Timeout "120";' | sudo tee /etc/apt/apt.conf.d/90orbcage >/dev/null
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+step() { printf '  - %s\n' "$*"; }
+# Run a command. Show its output only if it fails.
+quietly() { "$@" </dev/null >"$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }; }
+
+install_tool() { # TOOL URL SHELL
+  case " $requested " in *" $1 "*) ;; *) command -v "$1" >/dev/null || return 0 ;; esac
+  step "$1"
+  curl -fsSL --retry 3 "$2" -o "$tmp/install"
+  # setsid removes the terminal, so that installers cannot stop to ask questions.
+  quietly setsid -w "$3" "$tmp/install"
+  command -v "$1" >/dev/null || { cat "$tmp/log" >&2; echo "$1 is missing after its installer ran" >&2; exit 1; }
+}
+
+step "system packages"
+sudo apt-get update -qq
+quietly sudo -E apt-get install -yqq ca-certificates curl
+gh=""
+case " $requested " in *" gh "*) gh=gh ;; esac
+if [ -n "$gh" ] && [ ! -f /etc/apt/sources.list.d/github-cli.list ]; then
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o "$tmp/gh.gpg"
+  sudo install -Dm644 "$tmp/gh.gpg" /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" |
+    sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+  sudo apt-get update -qq
+fi
+quietly sudo -E apt-get upgrade -yqq
+quietly sudo -E apt-get install -yqq git $gh ripgrep jq unzip xz-utils build-essential
+
+# Node goes in /usr/local, not nvm, so that non-interactive shells find it.
+node_version=$(curl -fsSL https://nodejs.org/dist/index.json | jq -r 'map(select(.lts))[0].version')
+if [ "$(/usr/local/bin/node --version 2>/dev/null || true)" != "$node_version" ]; then
+  step "Node $node_version"
+  case $(uname -m) in aarch64) arch=arm64 ;; *) arch=x64 ;; esac
+  file="node-$node_version-linux-$arch.tar.xz"
+  curl -fsSL "https://nodejs.org/dist/$node_version/$file" -o "$tmp/$file"
+  curl -fsSL "https://nodejs.org/dist/$node_version/SHASUMS256.txt" -o "$tmp/sums"
+  (cd "$tmp" && grep " $file\$" sums | sha256sum -c --quiet)
+  sudo tar -xJf "$tmp/$file" -C /usr/local --strip-components=1 --no-same-owner
+fi
+
+mkdir -p ~/code ~/.local/bin
+export PATH="$HOME/.local/bin:$PATH"
+install_tool claude https://claude.ai/install.sh bash
+install_tool codex https://chatgpt.com/codex/install.sh sh
+install_tool agy https://antigravity.google/cli/install.sh bash
+install_tool pi https://pi.dev/install.sh sh
+install_tool t3 https://t3.codes/install.sh sh
+if command -v t3 >/dev/null; then
+  step "t3 service"
+  quietly t3 service install
+fi
+
+# The VM has no SSH keys, so GitHub SSH URLs go through HTTPS.
+git config --global --replace-all url.https://github.com/.insteadOf git@github.com: '^git@'
+git config --global --replace-all url.https://github.com/.insteadOf ssh://git@github.com/ '^ssh:'
+GUEST
+}
+
+# Set TOOLS from a list with commas or spaces.
+parse_tools() {
+  local tool list
+  list=$(printf '%s' "$1" | tr -s ', ' ' ')
+  case $list in all) TOOLS=$ALL_TOOLS; return ;; none) TOOLS=""; return ;; esac
+  for tool in $list; do
+    case " $ALL_TOOLS " in *" $tool "*) ;; *) echo "unknown tool: $tool (choose from: $ALL_TOOLS)" >&2; return 1 ;; esac
+  done
+  TOOLS=$list
+}
+
+# Check DIR[:PATH] and set MOUNT to "absolute Mac path:VM path".
+parse_mount() {
+  local dir=${1%%:*} dest="" path
+  case $1 in *:*) dest=${1#*:} ;; esac
+  # The tilde is literal when it comes from a prompt.
+  # shellcheck disable=SC2088
+  case $dir in "~"|"~/"*) dir="$HOME${dir#"~"}" ;; esac
+  if [ -z "$dir" ] || ! path=$(cd "$dir" 2>/dev/null && pwd -P); then
+    echo "no such folder: $dir" >&2; return 1
+  fi
+  case $path in
+    "$HOME"/?*) ;;
+    *) echo "can only share folders inside your home folder: $path" >&2; return 1 ;;
+  esac
+  # shellcheck disable=SC2088
+  [ -n "$dest" ] || dest="~/${path#"$HOME"/}"
+  dest=${dest%/}
+  # shellcheck disable=SC2088
+  case $dest in
+    */..|*/../*|"/home/$USER") echo "invalid VM path: $dest" >&2; return 1 ;;
+    "~/"?*|/?*) ;;
+    *) echo "the VM path must start with / or ~/, and cannot be the home folder: $dest" >&2; return 1 ;;
+  esac
+  case $path$dest in *[,:]*) echo "OrbStack cannot mount a path that contains ',' or ':'" >&2; return 1 ;; esac
+  MOUNT="$path:$dest"
+}
+
+warn_mounts() {
+  cat <<'WARNING'
+  WARNING: agents can read, change and delete everything in a shared folder,
+  including .env files. If your Mac later runs a changed file (git hook,
+  package script, build file), that code runs outside the VM.
+WARNING
+}
+
+# Ask PROMPT with an optional default. Sets ANSWER.
+ask() {
+  read -r -e -p "  $1${2:+ [$2]}: " ANSWER || die "cancelled"
+  ANSWER=${ANSWER:-$2}
+}
+
+label() {
+  case $1 in
+    claude) echo "Claude Code" ;;
+    codex) echo "Codex" ;;
+    agy) echo "Antigravity CLI" ;;
+    pi) echo "Pi" ;;
+    t3) echo "T3 Code" ;;
+    gh) echo "GitHub CLI (gh), to clone private repos and push" ;;
+  esac
+}
+
+ask_tools() {
+  local tool
+  say "Tools"
+  TOOLS=""
+  for tool in $ALL_TOOLS; do
+    if ask_yes "Install $(label "$tool")?"; then TOOLS="$TOOLS${TOOLS:+ }$tool"; fi
+  done
+}
+
+ask_mount() {
+  local path default=""
+  say "Shared folder"
+  warn_mounts
+  ask_yes "Share a Mac folder with the VM?" || return 0
+  # shellcheck disable=SC2088
+  if [ -d "$HOME/code" ]; then default="~/code"; fi
+  while true; do
+    ask "Mac folder to share" "$default"
+    case $ANSWER in *:*) echo "enter only the Mac folder here" >&2; continue ;; esac
+    parse_mount "$ANSWER" && break
+  done
+  path=${MOUNT%%:*}
+  default=${MOUNT#*:}
+  while true; do ask "Path in the VM" "$default"; parse_mount "$path:$ANSWER" && break; done
+  MOUNTS=("$MOUNT")
+}
+
+ask_yes() { # QUESTION
+  while true; do
+    ask "$1 (y/n)" y
+    case $ANSWER in y|Y|yes) return 0 ;; n|N|no) return 1 ;; esac
+  done
+}
+
+# Ask for each choice that the options did not make. Sets ASKED.
+ask_questions() {
+  if [ "$TOOLS" = ask ]; then ask_tools; ASKED=yes; fi
+  if [ "$GIT_CONFIG" = ask ]; then
+    say "Git"
+    if ask_yes "Copy your git name, email and basic settings?"; then GIT_CONFIG=yes; else GIT_CONFIG=no; fi
+    ASKED=yes
+  fi
+  if [ "$MOUNT_MODE" = ask ]; then ask_mount; ASKED=yes
+  elif [ ${#MOUNTS[@]} -gt 0 ]; then echo; warn_mounts; fi
+  # T3 Code has no login of its own.
+  if [ "$ASKED" = yes ] && [ -n "$TOOLS" ] && [ "$TOOLS" != t3 ]; then
+    say "Sign-in"
+    if ask_yes "Sign in to the services when the setup finishes?"; then SIGN_IN=yes; fi
+  fi
+}
+
+# Without a terminal, use the default for each choice that the options did not make.
+use_defaults() {
+  [ "$TOOLS" != ask ] || TOOLS=$ALL_TOOLS
+  [ "$GIT_CONFIG" != ask ] || GIT_CONFIG=yes
+  if [ "$MOUNT_MODE" = ask ] && [ -d "$HOME/code" ]; then
+    parse_mount "$HOME/code" || exit 1
+    MOUNTS=("$MOUNT")
+  fi
+  [ ${#MOUNTS[@]} -eq 0 ] || { echo; warn_mounts; }
+}
+
+show_summary() {
+  local mount
+  say "Summary"
+  echo "  VM:      $NAME"
+  echo "  Tools:   ${TOOLS:-none}"
+  echo "  Git:     copy settings: $GIT_CONFIG"
+  [ ${#MOUNTS[@]} -gt 0 ] || echo "  Shared:  nothing"
+  for mount in ${MOUNTS[@]+"${MOUNTS[@]}"}; do echo "  Shared:  ${mount%%:*} -> ${mount#*:}"; done
+}
+
+# Mount after creation: with 'orb create --mount', root can own the VM home folder.
+# Create each target first, so that its parent folders belong to the user.
+mount_folders() {
+  local mount dest vm_home spec=""
+  # shellcheck disable=SC2016
+  vm_home=$(orb -m "$NAME" bash -c 'echo "$HOME"' </dev/null)
+  for mount in "${MOUNTS[@]}"; do
+    dest=${mount#*:}
+    # shellcheck disable=SC2088
+    case $dest in "~/"*) dest="$vm_home${dest#"~"}" ;; esac
+    # Paths outside the VM home folder need root.
+    # shellcheck disable=SC2016
+    orb -m "$NAME" bash -c 'mkdir -p "$1" 2>/dev/null || sudo mkdir -p "$1"' _ "$dest" </dev/null
+    spec="$spec${spec:+,}${mount%%:*}:$dest"
+  done
+  orb config set "machine.$NAME.mounts" "$spec" >/dev/null
+  orb restart "$NAME"
+}
+
+# Refuse to reuse a VM that does not have the expected isolation.
+check_existing_vm() {
+  if [ "$MOUNT_MODE" != ask ]; then
+    die "VM '$NAME' exists. --mount and --no-mount only work when the VM is created.
+To change shared folders, set SOURCE:DEST pairs (or '' for none), then restart:
+  orb config set machine.$NAME.mounts '$HOME/code:/home/$USER/code'
+  orb restart $NAME"
+  fi
+  [ "$(vm_config isolated)" = true ] && [ "$(vm_config isolate_network)" = true ] && return
+  die "VM '$NAME' exists, but it is not fully isolated.
+I did not change it. Use another name ($0 -n NAME up), or isolate it:
+  orb config set machine.$NAME.isolated true
+  orb config set machine.$NAME.isolate_network true
+  orb restart $NAME"
+}
+
+copy_git_config() {
+  local key value
+  for key in user.name user.email init.defaultBranch pull.rebase push.default rerere.enabled; do
+    value=$(git config --global --get "$key") || continue
+    orb -m "$NAME" git config --global "$key" "$value" </dev/null
+  done
+}
+
+# Runs if 'up' stops early. A second 'up' does not know the earlier answers.
+setup_stopped() {
+  local tools git=""
+  echo
+  if ! vm_exists; then
+    echo "orbcage: stopped before the VM was created. Run 'up' again." >&2
+  elif [ ${#MOUNTS[@]} -gt 0 ] && [ -z "$(vm_config mounts)" ]; then
+    echo "orbcage: stopped before the folder was shared. To start again:" >&2
+    echo "  $0 -n $NAME teardown" >&2
+    echo "  $0 -n $NAME up" >&2
+  else
+    tools=$(printf '%s' "${TOOLS:-none}" | tr ' ' ',')
+    [ "$GIT_CONFIG" != yes ] || git=" --git-config"
+    echo "orbcage: setup did not finish. To continue from here:" >&2
+    echo "  $0 -n $NAME --tools $tools$git up" >&2
+  fi
+}
+
+# After Ctrl-C during creation, OrbStack finishes the VM in the background.
+wait_ready() {
+  local try
+  for try in $(seq 60); do
+    if ! orb info "$NAME" | grep -q '^State: provisioning' && vm_quiet true; then return; fi
+    [ "$try" != 1 ] || echo "  - waiting for the VM to start"
+    sleep 1
+  done
+  die "VM '$NAME' did not start"
+}
+
+show_connection_info() {
+  local bold="" plain="" line="------------------------------------------------------------"
+  if [ -t 1 ]; then bold=$(printf '\033[1m'); plain=$(printf '\033[0m'); fi
+  cat <<INFO
+
+$line
+  ${bold}VM '$NAME' is ready${plain}
+$line
+
+  ${bold}Open a shell in the VM${plain}
+    ssh $NAME@orb
+INFO
+  if has_tool t3; then
+    cat <<INFO
+
+  ${bold}Connect T3 Code on your Mac${plain}
+    1. Open Settings > Environments > Add environment > SSH
+    2. Enter this host:  $NAME@orb
+INFO
+  fi
+  cat <<INFO
+
+  ${bold}If an app does not accept '$NAME@orb', use${plain}
+    Host:  127.0.0.1
+    Port:  32222
+    User:  $NAME
+    Key:   ~/.orbstack/ssh/id_ed25519
+
+  ${bold}Manage the VM${plain}
+    $0 -n $NAME login     sign in to your services
+    $0 -n $NAME doctor    check that everything works
+$line
+INFO
+}
+
+cmd_up() {
+  SIGN_IN=no
+  ASKED=no
+  if vm_exists; then
+    check_existing_vm
+    [ "$TOOLS" != ask ] || TOOLS=""
+    [ "$GIT_CONFIG" != ask ] || GIT_CONFIG=no
+    trap setup_stopped EXIT
+    say "Updating '$NAME'"
+    wait_ready
+  else
+    if [ -t 0 ]; then ask_questions; else use_defaults; fi
+    show_summary
+    if [ "$ASKED" = yes ]; then ask_yes "Create the VM?" || die "cancelled"; fi
+    trap setup_stopped EXIT
+    say "Creating '$NAME'"
+    orb create --isolated --isolate-network ubuntu "$NAME" </dev/null
+    [ ${#MOUNTS[@]} -eq 0 ] || mount_folders
+  fi
+  say "Installing tools"
+  # $TOOLS is a checked list of words. With 'cat', orb does not take over the
+  # terminal, so that Ctrl-C works.
+  # shellcheck disable=SC2016,SC2086
+  guest_setup | orb -m "$NAME" bash -c '
+    file=$(mktemp) && cat > "$file" || exit 1
+    # After Ctrl-C, the old setup can still run in the VM. Two at once would collide.
+    lock=/tmp/orbcage.lock
+    flock -n "$lock" true || echo "  - waiting for an earlier setup to stop"
+    flock -o -w 600 "$lock" bash "$file" "$@"; s=$?
+    rm -f "$file"; exit $s' _ $TOOLS 2>&1 | cat
+  if [ "$GIT_CONFIG" = yes ]; then
+    say "Copying settings"
+    copy_git_config
+    ok "copied git name, email and basic settings"
+  fi
+  trap - EXIT
+  if [ "$SIGN_IN" = yes ]; then
+    say "Setup done. The VM is ready to use. The logins are optional now."
+    cmd_login
+  fi
+  show_connection_info
+}
+
+# --- login -------------------------------------------------------------------
+
+# Each installed tool that has its own login.
+services() {
+  local tool
+  for tool in gh claude codex agy pi; do
+    if has_tool "$tool"; then echo "$tool"; fi
+  done
+}
+
+signed_in() {
+  case $1 in
+    gh) vm_quiet 'gh auth status' ;;
+    claude) vm_quiet 'claude auth status' ;;
+    codex)  vm_quiet 'codex login status' ;;
+    agy) vm_quiet 'agy login --status' ;;
+    # Pi signs in per model provider. One stored provider is enough.
+    pi) vm_quiet 'jq -e "length > 0" ~/.pi/agent/auth.json' ;;
+  esac
+}
+
+login_gh() {
+  local token
+  # Set the git helper first; otherwise browser login stops to ask about it.
+  vm 'gh auth setup-git --hostname github.com --force'
+  echo "  b) Browser login: easy, but gives agents access to all your repos"
+  echo "  t) Fine-grained token: limit agents to the repos you select"
+  ask "Choose b or t" b
+  case $ANSWER in
+    t)
+      echo "  Create a token: https://github.com/settings/personal-access-tokens/new"
+      read -r -s -p "  Paste the token (hidden): " token; echo
+      printf '%s' "$token" | vm 'gh auth login --hostname github.com --git-protocol https --with-token'
+      ;;
+    b)
+      open https://github.com/login/device
+      vm 'BROWSER=true gh auth login --hostname github.com --git-protocol https --web'
+      ;;
+    *) echo "  Unknown choice"; return 1 ;;
+  esac
+}
+
+login_claude() { vm 'BROWSER=true claude auth login'; }
+
+# Some ChatGPT workspaces block device codes, so use the normal browser login.
+# It returns to localhost:1455 on the Mac. The tunnel carries that into the VM.
+login_codex() {
+  if nc -z 127.0.0.1 1455 >/dev/null 2>&1; then
+    echo "  Port 1455 is in use on this Mac. Close the other Codex login, then try again."
+    return 1
+  fi
+  echo "  Open the link below in your Mac browser."
+  # OrbStack's own config file works even if ~/.ssh/config does not include it.
+  ssh -F ~/.orbstack/ssh/config -t -o ExitOnForwardFailure=yes -L 127.0.0.1:1455:127.0.0.1:1455 \
+    "$NAME@orb" "bash -lc 'BROWSER=true codex login'"
+}
+
+login_agy() { vm 'agy login --no-browser'; }
+
+login_pi() {
+  local provider
+  echo "  Pi signs in to a model provider, for example anthropic, openai-codex or google."
+  read -r -p "  Provider (Enter to skip): " provider
+  [[ $provider =~ ^[a-z0-9-]+$ ]] || return 1
+  vm "pi auth login $provider --no-browser"
+}
+
+# Runs in a subshell, so that Ctrl-C or an error ends only this service.
+login_service() {
+  local name
+  if [ "$1" = gh ]; then name=GitHub; else name=$(label "$1"); fi
+  ask_yes "Sign in to $name now?" || return 1
+  "login_$1"
+}
+
+cmd_login() {
+  vm_exists || die "VM '$NAME' does not exist. Run: $0 -n $NAME up"
+  [ -t 0 ] || die "login needs a terminal"
+  local service later="" terminal
+  terminal=$(stty -g)
+  echo "  Answer n, or press Ctrl-C, to leave a service for later."
+  trap : INT
+  for service in $(services); do
+    say "$service"
+    if signed_in "$service"; then ok "signed in"; continue; fi
+    ( trap - INT; login_service "$service" ) || true
+    # A cancelled prompt can leave the terminal without echo.
+    stty "$terminal"
+    echo
+    if signed_in "$service"; then ok "signed in"; else warn "not signed in yet"; later="$later $service"; fi
+  done
+  trap - INT
+  if [ -z "$later" ]; then
+    say "Done. All services are signed in."
+  else
+    say "Done. Left for later:$later"
+    echo "  To sign in at any time: $0 -n $NAME login"
+  fi
+}
+
+# --- doctor ------------------------------------------------------------------
+
+expect_config() { # KEY EXPECTED
+  local value
+  value=$(vm_config "$1")
+  if [ "$value" = "$2" ]; then ok "$1 = ${value:-none}"; else bad "$1 = ${value:-none} (expected ${2:-none})"; fi
+}
+
+# Shared folders are allowed, but the VM must have only the configured ones.
+check_mounts() {
+  local mounts expected actual
+  mounts=$(vm_config mounts)
+  expected=$(printf '%s' "$mounts" | tr ',' '\n' | grep -c . || true)
+  actual=$(vm 'grep -c " virtiofs " /proc/mounts || true' </dev/null)
+  if [ "$actual" != "$expected" ]; then bad "VM has $actual Mac mounts, but $expected are configured"
+  elif [ "$expected" = 0 ]; then ok "no Mac folders shared"
+  else warn "agents can change these Mac folders: $mounts"; fi
+}
+
+# Open a real listener on Mac localhost, then try to reach it from the VM.
+check_mac_ports() {
+  local port=$((20000 + RANDOM % 10000)) pid reached=no control=no
+  nc -lk 127.0.0.1 "$port" >/dev/null 2>&1 &
+  pid=$!
+  sleep 1
+  nc -z 127.0.0.1 "$port" >/dev/null 2>&1 && control=yes
+  vm_quiet "timeout 3 bash -c '</dev/tcp/host.orb.internal/$port'" && reached=yes
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  if [ "$control" = no ]; then bad "could not test Mac localhost access"
+  elif [ "$reached" = yes ]; then bad "VM can reach Mac localhost"
+  else ok "VM cannot reach Mac localhost"; fi
+}
+
+cmd_doctor() {
+  vm_exists || die "VM '$NAME' does not exist. Run: $0 -n $NAME up"
+  FAILED=0
+  vm_quiet true || die "cannot run commands in '$NAME'"
+
+  say "Isolation"
+  expect_config isolated true
+  expect_config isolate_network true
+  expect_config forward_ssh_agent false
+  check_mounts
+  if vm_quiet 'mac true'; then bad "VM can run Mac commands"; else ok "VM cannot run Mac commands"; fi
+  check_mac_ports
+
+  say "Tools"
+  local tool version service
+  for tool in git rg node $ALL_TOOLS; do
+    case " $ALL_TOOLS " in *" $tool "*) has_tool "$tool" || { echo "  -     $tool: not installed"; continue; } ;; esac
+    if version=$(vm "$tool --version" </dev/null 2>/dev/null) && [ -n "$version" ]; then
+      ok "$tool: ${version%%$'\n'*}"
+    else bad "$tool not found"; fi
+  done
+  if ! has_tool t3; then :
+  elif vm_quiet 'systemctl --user is-active t3code.service'; then ok "T3 Code service running"; else bad "T3 Code service not running"; fi
+  if vm_quiet 'curl -fsS -m 10 https://github.com'; then ok "internet access"; else bad "no internet access"; fi
+  if ssh -o BatchMode=yes -o ConnectTimeout=5 "$NAME@orb" true </dev/null >/dev/null 2>&1; then
+    ok "ssh $NAME@orb"
+  else
+    bad "ssh $NAME@orb does not work. ~/.ssh/config needs this line above all Host blocks:"
+    echo "          Include ~/.orbstack/ssh/config"
+  fi
+
+  say "Logins"
+  for service in $(services); do
+    if signed_in "$service"; then ok "$service"; else warn "$service: not signed in"; fi
+  done
+  return "$FAILED"
+}
+
+# --- teardown ----------------------------------------------------------------
+
+# This part runs inside the VM. It lists git repos on the VM disk that have work
+# which exists nowhere else. It does not look inside shared Mac folders.
+guest_unsaved_work() {
+  cat <<'GUEST'
+find ~ -xdev \( -name node_modules -o -name .cache -o -name .nvm \) -prune -o -name .git -print 2>/dev/null |
+while IFS= read -r git_path; do
+  repo=${git_path%/.git}
+  if ! changes=$(git -C "$repo" status --porcelain 2>/dev/null); then
+    echo "$repo: could not check"; continue
+  fi
+  files=$(printf '%s' "$changes" | grep -c '')
+  # A new branch without commits has no valid HEAD. Other branches still count.
+  head=$(git -C "$repo" rev-parse -q --verify HEAD)
+  commits=$(git -C "$repo" log $head --branches --not --remotes --oneline 2>/dev/null | wc -l)
+  stashes=$(git -C "$repo" stash list | wc -l)
+  [ "$files$commits$stashes" = 000 ] ||
+    echo "$repo: $files changed files, $commits unpushed commits, $stashes stashes"
+done
+echo CHECKED
+GUEST
+}
+
+cmd_teardown() {
+  [ -t 0 ] || die "teardown needs a terminal"
+  vm_exists || die "VM '$NAME' does not exist"
+  [ "$(vm_config isolated)" = true ] ||
+    die "'$NAME' is not an isolated VM, so orbcage did not create it. To delete it, use: orb delete $NAME"
+
+  local work mounts typed
+  say "Checking '$NAME' for work that exists only in the VM"
+  # Text from the VM is not trusted, so remove control characters.
+  work=$(guest_unsaved_work | orb -m "$NAME" bash 2>/dev/null | LC_ALL=C tr -cd '[:print:]\n') || work=""
+  case $work in
+    CHECKED) ok "no unsaved git work found in the VM home folder" ;;
+    *CHECKED) printf '%s\n' "${work%CHECKED}" | sed '/^$/d; s/^/  LOST  /' ;;
+    *) warn "could not check for unsaved work" ;;
+  esac
+  mounts=$(vm_config mounts)
+
+  say "This deletes"
+  echo "  - the VM '$NAME' and every file on its disk, including files outside git"
+  echo "  - the logins and agent history stored in it"
+  if [ -n "$mounts" ]; then echo "  Shared Mac folders stay: $mounts"; fi
+  echo
+  read -r -p "  Type the VM name to delete it: " typed || die "cancelled"
+  [ "$typed" = "$NAME" ] || die "cancelled, nothing was deleted"
+
+  say "Deleting '$NAME'"
+  if [ -n "$mounts" ]; then
+    # Unmount first, so that the delete cannot touch Mac files.
+    orb config set "machine.$NAME.mounts" "" >/dev/null
+    orb restart "$NAME"
+    vm_quiet '! grep -q " virtiofs " /proc/mounts' || die "a Mac folder is still mounted, so I did not delete the VM"
+    ok "unmounted shared folders"
+  fi
+  orb delete -f "$NAME"
+  ! vm_exists || die "OrbStack did not delete '$NAME'"
+  ok "deleted the VM"
+  say "Done. The tokens are deleted but may still be valid. To revoke them, use each service's settings page."
+  echo "  GitHub: https://github.com/settings/applications or https://github.com/settings/tokens"
+  echo "  Also remove '$NAME' from your Mac apps."
+}
+
+# --- main --------------------------------------------------------------------
+
+# Bash reads a script while it runs. With everything in functions and 'exit' on
+# the last line, an edit to this file cannot break a run that already started.
+main() {
+  COMMAND=""
+  MOUNTS=()
+  MOUNT_MODE=ask
+  TOOLS=ask
+  GIT_CONFIG=ask
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -h|--help) usage; exit 0 ;;
+      --git-config) GIT_CONFIG=yes; shift ;;
+      --no-git-config) GIT_CONFIG=no; shift ;;
+      --no-mount)
+        [ ${#MOUNTS[@]} -eq 0 ] || die "use --mount or --no-mount, not both"
+        MOUNT_MODE=none; shift ;;
+      -n|--name|--tools|--mount)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        case $1 in
+          -n|--name) NAME=$2 ;;
+          --tools) parse_tools "$2" || exit 1 ;;
+          --mount)
+            [ "$MOUNT_MODE" != none ] || die "use --mount or --no-mount, not both"
+            parse_mount "$2" || exit 1
+            MOUNTS+=("$MOUNT"); MOUNT_MODE=custom ;;
+        esac
+        shift 2 ;;
+      up|login|doctor|teardown)
+        [ -z "$COMMAND" ] || die "use one command at a time"
+        COMMAND=$1; shift ;;
+      *) die "unknown argument: $1 (see orbcage --help)" ;;
+    esac
+  done
+  [ -n "$COMMAND" ] || { usage; exit 1; }
+  command -v orb >/dev/null || die "OrbStack is not installed: https://orbstack.dev"
+  if [ -z "$NAME" ]; then
+    case $COMMAND in
+      up)
+        NAME=$DEFAULT_NAME
+        if [ -t 0 ]; then
+          say "Name"
+          while true; do ask "VM name" "$DEFAULT_NAME"; check_name "$ANSWER" && break; done
+          NAME=$ANSWER
+        fi ;;
+      teardown) die "teardown needs a VM name: $0 -n NAME teardown" ;;
+      *) NAME=$DEFAULT_NAME ;;
+    esac
+  fi
+  check_name "$NAME" || exit 1
+  "cmd_$COMMAND"
+}
+
+main "$@"; exit
